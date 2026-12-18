@@ -11,13 +11,17 @@ column. Columns are sorted in JavaScript's default UTF-16 code-unit order,
 every line ends with one LF, and a field is quoted exactly when it holds a
 comma, a double quote, an LF or a CR, with inner quotes doubled.
 
-Speed comes from letting the native `JSON.parse` do the decoding, then a
-single recursive walk per row that records finished CSV cells into flat
-arrays indexed through a null-prototype column map (safe for `__proto__`
-and `constructor` keys). Output rows are sparse arrays of header width,
-filled at sorted positions and joined natively, so holes become empty
-cells. A hand-written scanner was measured well behind this on the kit's
-own timings, so there is none.
+Speed comes from letting the native `JSON.parse` do the decoding, then
+either a compiled extractor for the common uniform-shape table (the first
+row's shape turned into direct property loads, every row validated as it
+is extracted, any shape change falling back) or a single recursive trie
+walk per row that records finished CSV cells into flat arrays indexed
+through a null-prototype column map (safe for `__proto__` and
+`constructor` keys). Output rows are sparse arrays of header width, filled
+at sorted positions and joined natively, so holes become empty cells; a
+very wide and sparse table is built from sorted cells and comma runs
+instead. A hand-written scanner was measured well behind this, so there
+is none.
 
 ## Run it
 
