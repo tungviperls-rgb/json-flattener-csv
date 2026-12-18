@@ -9,19 +9,23 @@ become dotted column names (`user.name`), arrays stay as compact JSON text,
 null and missing fields are empty cells, and an empty object names no
 column. Columns are sorted in JavaScript's default UTF-16 code-unit order,
 every line ends with one LF, and a field is quoted exactly when it holds a
-comma, a double quote, an LF or a CR, with inner quotes doubled.
+comma, a double quote, an LF or a CR, with inner quotes doubled. When two
+paths flatten to the same column name, the cell recorded last wins.
 
-Speed comes from letting the native `JSON.parse` do the decoding, then
-either a compiled extractor for the common uniform-shape table (the first
-row's shape turned into direct property loads, every row validated as it
-is extracted, any shape change falling back) or a single recursive trie
-walk per row that records finished CSV cells into flat arrays indexed
-through a null-prototype column map (safe for `__proto__` and
-`constructor` keys). Output rows are sparse arrays of header width, filled
-at sorted positions and joined natively, so holes become empty cells; a
-very wide and sparse table is built from sorted cells and comma runs
-instead. A hand-written scanner was measured well behind this, so there
-is none.
+Speed comes from letting the native `JSON.parse` do the decoding, then one
+trie walk per row: each trie node remembers its children in discovery
+order, and since rows repeat their key order the walk matches enumerated
+keys against known children positionally before falling back to a
+null-prototype dictionary (safe for `__proto__` and `constructor` keys, and
+resolving dotted-key collisions through a shared column index). The first
+rows are recorded into one interleaved flat array; once the column set
+looks stable and the table is dense enough, the walk fills a reused
+header-width cells array directly at sorted positions, and a column that
+first appears after that switch aborts to a full recorded rerun so late
+columns stay correct. Very wide and sparse tables are built from sorted
+cells and comma runs instead. A generated per-shape extractor and a
+hand-written scanner were both measured behind this in fresh processes, so
+there is neither.
 
 ## Run it
 
