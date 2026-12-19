@@ -19,13 +19,18 @@ keys against known children positionally before falling back to a
 null-prototype dictionary (safe for `__proto__` and `constructor` keys, and
 resolving dotted-key collisions through a shared column index). The first
 rows are recorded into one interleaved flat array; once the column set
-looks stable and the table is dense enough, the walk fills a reused
-header-width cells array directly at sorted positions, and a column that
-first appears after that switch aborts to a full recorded rerun so late
-columns stay correct. Very wide and sparse tables are built from sorted
-cells and comma runs instead. A generated per-shape extractor and a
-hand-written scanner were both measured behind this in fresh processes, so
-there is neither.
+looks stable and the table is dense enough, each trie leaf is stamped with
+its sorted header position and the walk fills a reused cells array
+directly at those positions — and when every probe row filled every column
+with no colliding paths, the array is not even cleared between rows. A
+column that first appears after that switch (or a row that stops filling
+every column) aborts to a full recorded rerun so late columns stay
+correct. Rows are assembled with `Array.join` (string concatenation
+measured faster warm but slower in fresh processes), and very wide sparse
+tables from insertion-sorted cells and lazily cached comma runs. A
+generated per-shape
+extractor and a hand-written scanner were both measured behind this in
+fresh processes, so there is neither.
 
 ## Run it
 

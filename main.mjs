@@ -1,4 +1,4 @@
-// Fastest Nested JSON Flattener to Dotted CSV (v5)
+// Fastest Nested JSON Flattener to Dotted CSV (v6)
 //
 // JSON array of objects -> CSV: nested plain objects become dotted
 // columns, arrays stay compact JSON text, null/missing are empty
@@ -8,28 +8,36 @@
 // paths flatten to the same column name (a dotted key next to a
 // nested object), the cell recorded last in key order wins.
 //
-// Speed (JSON.parse decodes natively; a hand scanner measured far
-// behind it, and so did a generated per-shape extractor: in fresh
-// processes its compile + interpreter warm-up cost more than the
-// trie walk it replaced on every shape except one narrow uniform
-// table, and lost badly on deep and wide ones):
+// Speed (JSON.parse decodes natively; a hand scanner and a
+// generated per-shape extractor both measured far behind it in
+// fresh processes, so there is neither):
 //  - One trie walk per row. Each trie node remembers its children
 //    in discovery order, and because rows repeat their key order,
 //    the walk matches the i-th enumerated key against the i-th
 //    known child by identity before falling back to the node's
 //    null-prototype dictionary (which keeps __proto__ and
 //    constructor keys safe and resolves dotted-key collisions
-//    through a shared column index). No hashing on the hot path.
+//    through a shared column index). No hashing on the hot path,
+//    and the column-index lookup is inlined at each leaf.
 //  - The first rows are recorded into one interleaved flat array
 //    ([column, finished cell, ...]; number cells stay raw and the
-//    output join converts them). Once the column set looks stable
-//    and the table is dense enough, the walk switches to filling
-//    a reused header-width cells array directly at sorted
-//    positions -- no recording, no scatter pass. A column that
-//    first appears after the switch aborts to a full recorded
-//    rerun, so late columns stay correct.
-//  - Very wide and sparse tables are built from sorted cells and
-//    comma runs instead of joining a mostly-empty row array.
+//    output conversion stringifies them). Once the column set
+//    looks stable and the table is dense enough, each trie leaf
+//    node is stamped once with its sorted header position and
+//    the walk fills a reused cells array directly at those
+//    positions -- no recording, no scatter pass, no per-leaf
+//    index translation. When every probe row filled every column
+//    and no two paths collide, the cells array is not even
+//    cleared between rows: a row whose leaf count differs bails
+//    to a full recorded rerun, as does any column that first
+//    appears after the switch, so late columns stay correct.
+//  - Rows are assembled with Array.join: assembling them by
+//    string concatenation measured faster in a warm process but
+//    slower in fresh ones, where the concatenation loop runs
+//    interpreted and its rope still has to flatten on write.
+//  - Very wide and sparse tables are built from insertion-sorted
+//    cells and lazily cached comma runs instead of joining a
+//    mostly-empty row array.
 
 import { readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
 
@@ -55,12 +63,12 @@ function arrCell(v) {
 
 // Trie node: [children by key, column index or -1, full dotted
 // name, child keys in discovery order, children in discovery
-// order]. The column index is resolved lazily at the first leaf,
-// so a node that only ever holds objects (or an empty object)
-// names no column; two nodes whose dotted names collide share
-// one column index.
+// order, sorted header position or -1]. The column index is
+// resolved lazily at the first leaf, so a node that only ever
+// holds objects (or an empty object) names no column; two nodes
+// whose dotted names collide share one column index.
 function newNode(name) {
-  return [Object.create(null), -1, name, [], []];
+  return [Object.create(null), -1, name, [], [], -1];
 }
 
 function solveTable(rows, speculative) {
@@ -105,15 +113,18 @@ function solveTable(rows, speculative) {
       const child = keys[i] === key ? kids[i] : childOf(node, key);
       i++;
       const t = typeof v;
-      if (t === 'object' && v !== null && !Array.isArray(v)) {
-        walkRec(v, child);
-        continue;
+      if (t === 'object') {
+        if (v !== null && !Array.isArray(v)) {
+          walkRec(v, child);
+          continue;
+        }
       }
-      if (t === 'string') rec.push(colOf(child), esc(v));
-      else if (t === 'number') rec.push(colOf(child), v);
-      else if (t === 'boolean') rec.push(colOf(child), v ? 'true' : 'false');
-      else if (v === null) rec.push(colOf(child), '');
-      else rec.push(colOf(child), arrCell(v));
+      const ci = child[1] < 0 ? colOf(child) : child[1];
+      if (t === 'string') rec.push(ci, esc(v));
+      else if (t === 'number') rec.push(ci, v);
+      else if (t === 'boolean') rec.push(ci, v ? 'true' : 'false');
+      else if (v === null) rec.push(ci, '');
+      else rec.push(ci, arrCell(v));
     }
   }
 
@@ -130,7 +141,7 @@ function solveTable(rows, speculative) {
   const ncols0 = colNames.length;
   const avgCells = probe ? (rec.length >> 1) / probe : 0;
   const direct =
-    speculative && rows.length > probe && ncols0 > 0 && ncols0 <= 128 && avgCells * 8 >= ncols0;
+    speculative && rows.length > probe && ncols0 > 0 && ncols0 <= 1024 && avgCells * 8 >= ncols0;
 
   if (!direct) {
     for (let r = probe; r < rows.length; r++) {
@@ -151,9 +162,33 @@ function solveTable(rows, speculative) {
   const pos = new Int32Array(ncols0); // discovery index -> header position
   for (let p = 0; p < ncols0; p++) pos[colIndex[sorted[p]]] = p;
 
+  // Stamp each leaf node with its header position once, and count
+  // leaf nodes: if there are exactly as many as columns, no two
+  // paths collide, so a row with ncols0 leaves fills every cell.
+  let leafNodes = 0;
+  (function prep(node) {
+    if (node[1] >= 0) {
+      leafNodes++;
+      node[5] = pos[node[1]];
+    }
+    const kids = node[4];
+    for (let i = 0; i < kids.length; i++) prep(kids[i]);
+  })(root);
+
+  const probeCells = rec.length >> 1;
+  let fullMode = leafNodes === ncols0;
+  if (fullMode) {
+    for (let r = 0; r < probe; r++) {
+      const end = r + 1 < probe ? rowStart[r + 1] : probeCells;
+      if (end - rowStart[r] !== ncols0) {
+        fullMode = false;
+        break;
+      }
+    }
+  }
+
   let out = sorted.map(esc).join(',') + '\n';
   const cells = new Array(ncols0).fill('');
-  const probeCells = rec.length >> 1;
   for (let r = 0; r < probe; r++) {
     cells.fill('');
     const end = r + 1 < probe ? rowStart[r + 1] : probeCells;
@@ -162,6 +197,11 @@ function solveTable(rows, speculative) {
   }
 
   let bailed = false;
+  let leafCount = 0;
+  // Two copies of the direct walk: the full-mode one counts leaves
+  // (that count is what makes skipping the cells clear safe), the
+  // plain one does not -- counting every leaf in both measured
+  // as a real cost in fresh processes.
   function walkDirect(obj, node) {
     const keys = node[3];
     const kids = node[4];
@@ -180,16 +220,18 @@ function solveTable(rows, speculative) {
       }
       i++;
       const t = typeof v;
-      if (t === 'object' && v !== null && !Array.isArray(v)) {
-        walkDirect(v, child);
-        if (bailed) return;
-        continue;
+      if (t === 'object') {
+        if (v !== null && !Array.isArray(v)) {
+          walkDirect(v, child);
+          if (bailed) return;
+          continue;
+        }
       }
       if (child[1] < 0) {
         bailed = true; // leaf where the probe only saw objects/empty
         return;
       }
-      const p = pos[child[1]];
+      const p = child[5];
       if (t === 'string') cells[p] = esc(v);
       else if (t === 'number') cells[p] = v;
       else if (t === 'boolean') cells[p] = v ? 'true' : 'false';
@@ -198,11 +240,59 @@ function solveTable(rows, speculative) {
     }
   }
 
-  for (let r = probe; r < rows.length; r++) {
-    cells.fill('');
-    if (isRow(rows[r])) walkDirect(rows[r], root);
-    if (bailed) return solveTable(rows, false);
-    out += cells.join(',') + '\n';
+  function walkFull(obj, node) {
+    const keys = node[3];
+    const kids = node[4];
+    let i = 0;
+    for (const key in obj) {
+      const v = obj[key];
+      let child;
+      if (keys[i] === key) {
+        child = kids[i];
+      } else {
+        child = node[0][key];
+        if (child === undefined) {
+          bailed = true;
+          return;
+        }
+      }
+      i++;
+      const t = typeof v;
+      if (t === 'object') {
+        if (v !== null && !Array.isArray(v)) {
+          walkFull(v, child);
+          if (bailed) return;
+          continue;
+        }
+      }
+      if (child[1] < 0) {
+        bailed = true; // leaf where the probe only saw objects/empty
+        return;
+      }
+      leafCount++;
+      const p = child[5];
+      if (t === 'string') cells[p] = esc(v);
+      else if (t === 'number') cells[p] = v;
+      else if (t === 'boolean') cells[p] = v ? 'true' : 'false';
+      else if (v === null) cells[p] = '';
+      else cells[p] = arrCell(v);
+    }
+  }
+
+  if (fullMode) {
+    for (let r = probe; r < rows.length; r++) {
+      leafCount = 0;
+      if (isRow(rows[r])) walkFull(rows[r], root);
+      if (bailed || leafCount !== ncols0) return solveTable(rows, false);
+      out += cells.join(',') + '\n';
+    }
+  } else {
+    for (let r = probe; r < rows.length; r++) {
+      cells.fill('');
+      if (isRow(rows[r])) walkDirect(rows[r], root);
+      if (bailed) return solveTable(rows, false);
+      out += cells.join(',') + '\n';
+    }
   }
   return out;
 }
@@ -220,31 +310,41 @@ function finishRec(rows, rec, rowStart, colNames, colIndex) {
   const avgCells = rows.length ? ncells / rows.length : 0;
   if (ncols > 200 && avgCells * 64 < ncols) {
     // Very wide and sparse: build each row from its sorted cells
-    // and comma runs, skipping the wide join. The stable sort
-    // leaves a duplicated column's cells in recording order, and
-    // only the last one is emitted.
+    // and comma runs, skipping the wide join. The stable insertion
+    // sort leaves a duplicated column's cells in recording order,
+    // and only the last one is emitted. Comma runs are cached
+    // lazily so a huge column count costs no quadratic prebuild.
     const cellPos = new Int32Array(ncells);
     for (let k = 0; k < ncells; k++) cellPos[k] = pos[rec[2 * k]];
-    // Prebuilt comma runs: every row reuses the same run strings
-    // instead of allocating a fresh repeat per gap.
-    const runs = [''];
-    for (let i = 1; i <= ncols; i++) runs.push(runs[i - 1] + ',');
+    const runs = new Array(ncols + 1);
+    runs[0] = '';
     const order = [];
     const segs = [];
     for (let r = 0; r < rows.length; r++) {
       order.length = 0;
       for (let k = rowStart[r]; k < rowStart[r + 1]; k++) order.push(k);
-      order.sort((x, y) => cellPos[x] - cellPos[y]);
+      for (let a = 1; a < order.length; a++) {
+        const x = order[a];
+        const xp = cellPos[x];
+        let b = a - 1;
+        while (b >= 0 && cellPos[order[b]] > xp) {
+          order[b + 1] = order[b];
+          b--;
+        }
+        order[b + 1] = x;
+      }
       segs.length = 0;
       let prev = -1;
       for (let i = 0; i < order.length; i++) {
         const k = order[i];
         const p = cellPos[k];
         if (i + 1 < order.length && cellPos[order[i + 1]] === p) continue;
-        segs.push(runs[prev < 0 ? p : p - prev], rec[2 * k + 1]);
+        const gap = prev < 0 ? p : p - prev;
+        segs.push(runs[gap] ?? (runs[gap] = ','.repeat(gap)), rec[2 * k + 1]);
         prev = p;
       }
-      segs.push(runs[order.length === 0 ? ncols - 1 : ncols - 1 - prev]);
+      const tail = order.length === 0 ? ncols - 1 : ncols - 1 - prev;
+      segs.push(runs[tail] ?? (runs[tail] = ','.repeat(tail)));
       out += segs.join('') + '\n';
     }
   } else {
